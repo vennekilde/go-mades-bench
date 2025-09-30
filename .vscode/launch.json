@@ -11,14 +11,22 @@
             "mode": "auto",
             "program": ".",
             "args": [
-                "-n=250",
+                "-n=0",
+                "-max-in-transit=0",
                 "-size=2500",
                 "-goroutines=1",
                 "-receiver=ecp-endpoint",
-                "-inbox-addr=amqps://0.0.0.0:11005",
-                "-inbox-user=endpoint",
-                "-inbox-pass=password",
-                "-outbox-addr=amqps://0.0.0.0:11005",
+                "-inbox-addr=amqp://localhost:13001",
+                "-inbox-user=admin",
+                "-inbox-pass=admin",
+                "-outbox-addr=amqp://localhost:13001",
+                "-outbox-user=admin",
+                "-outbox-pass=admin",
+                "-mode=amqp",
+                "-producers=0",
+                "-cleanup=false",
+                "-consumers=10",
+                "-connections=5",
             ]
         }
     ] 

@@ -1,12 +1,13 @@
 package main
 
 import (
-	"context"
 	"log"
 	"os"
 	"time"
 
 	"github.com/Azure/go-amqp"
+	"github.com/google/uuid"
+	"go.uber.org/zap"
 )
 
 type BencherFlags struct {
@@ -14,9 +15,14 @@ type BencherFlags struct {
 
 	payloadSize  uint64
 	payloadCount uint64
+	connections  uint64
 	goroutines   uint64
+	producers    uint64
+	consumers    uint64
 	maxInTransit uint64
 	durable      bool
+	fullyRandom  bool
+	cleanup      bool
 
 	receiverCode string
 	messageType  string
@@ -42,9 +48,8 @@ type Bencher struct {
 	outboxConn     *AMQPConn
 	inboxConn      *AMQPConn
 
-	tracker        *Tracker
-	messageTracker *MessageTracker
-	queues         *Queues
+	tracker *Tracker
+	queues  *Queues
 }
 
 func NewBencher() *Bencher {
@@ -83,159 +88,166 @@ func (b *Bencher) ConfigureTracker(trackerCount int, payloadSize uint64) {
 	}
 }
 
-func (b *Bencher) CreateQueueEndpointOutbox(conn *AMQPConn, trackID int, isTracing bool, eventFlags int) *SenderQueue {
+func (b *Bencher) CreateQueueEndpointOutbox(conn *AMQPConn, trackID int, isTracing bool, eventFlags int, queue string) *SenderQueue {
 	sendTracker := NewTrackable()
 	sendTracker.Name = "Sent to outbox"
-	sendTracker.EstimatedEventSize = b.payloadSize
 	sendTracker.Limit = b.payloadCount
 	b.tracker.Trackables[trackID] = sendTracker
 
-	queue := &SenderQueue{
-		CreateMsg:         CreateMadesMsgCreator(b.receiverCode, b.messageType, isTracing, eventFlags, b.durable),
-		PayloadSize:       b.payloadSize,
-		Queue:             NewQueue(b.messageTracker, sendTracker),
+	receiveQueue := &SenderQueue{
+		MsgCreator: &MadesMsgCreator{
+			testID:       uuid.NewString()[0:8],
+			receiverCode: b.receiverCode,
+			messageType:  b.messageType,
+			isTracing:    isTracing,
+			eventFlags:   eventFlags,
+			durable:      b.durable,
+			size:         int(b.payloadSize),
+			fullyRandom:  b.fullyRandom,
+		},
+		Queue:             NewQueue(sendTracker),
 		maxUnacknowledged: b.maxInTransit,
-		sender:            conn.senders[0],
-		senderCount:       int(b.goroutines),
+		senders:           conn.senders[queue],
+		goroutines:        int(b.goroutines),
 	}
 
-	return queue
+	return receiveQueue
 }
 
-func (b *Bencher) CreateQueueEndpointOutboxReply(trackID int) *ReceiveQueue {
+func (b *Bencher) CreateQueueEndpointOutboxReply(trackID int, queue string) *ReceiveQueue {
 	replyTracker := NewTrackable()
 	replyTracker.Name = "Sent to broker"
-	replyTracker.EstimatedEventSize = b.payloadSize
 	replyTracker.Limit = b.payloadCount
 	b.tracker.Trackables[trackID] = replyTracker
 
-	queue := &ReceiveQueue{
+	receiveQueue := &ReceiveQueue{
 		IdentifyMsg: HandleMadesReplyMessage,
-		Queue:       NewQueue(b.messageTracker, replyTracker),
-		receivers: []*amqp.Receiver{
-			b.outboxConn.receivers[0],
-		},
+		Queue:       NewQueue(replyTracker),
+		receivers:   b.outboxConn.receivers[queue],
 	}
 
-	return queue
+	return receiveQueue
 }
 
-func (b *Bencher) CreateQueueEndpointSendEvent(trackID int) *ReceiveQueue {
+func (b *Bencher) CreateQueueEndpointSendEvent(trackID int, queue string) *ReceiveQueue {
 	deliveryTracker := NewTrackable()
 	deliveryTracker.Name = "Delivery event"
-	deliveryTracker.EstimatedEventSize = 100 // Roughly
 	deliveryTracker.Limit = b.payloadCount
 	b.tracker.Trackables[trackID] = deliveryTracker
 
 	receivedTracker := NewTrackable()
 	receivedTracker.Name = "Received event"
-	receivedTracker.EstimatedEventSize = 100 // Roughly
 	receivedTracker.Limit = b.payloadCount
 	b.tracker.Trackables[trackID+1] = receivedTracker
 
-	queue := &ReceiveQueue{
+	receiveQueue := &ReceiveQueue{
 		IdentifyMsg: HandleMadesSendEventMessage,
-		Queue:       NewQueue(b.messageTracker, deliveryTracker, receivedTracker),
-		receivers: []*amqp.Receiver{
-			b.outboxConn.receivers[1],
-		},
+		Queue:       NewQueue(deliveryTracker, receivedTracker),
+		receivers:   b.outboxConn.receivers[queue],
 	}
 
-	return queue
+	return receiveQueue
 }
 
-func (b *Bencher) CreateQueueEndpointSendEventTracing(trackID int) *ReceiveQueue {
+func (b *Bencher) CreateQueueEndpointSendEventTracing(trackID int, queue string) *ReceiveQueue {
 	receivedTracker := NewTrackable()
 	receivedTracker.Name = "Received event"
-	receivedTracker.EstimatedEventSize = 100 // Roughly
 	receivedTracker.Limit = b.payloadCount
 	b.tracker.Trackables[trackID] = receivedTracker
 
-	queue := &ReceiveQueue{
+	receiveQueue := &ReceiveQueue{
 		IdentifyMsg: HandleMadesSendEventMessage,
-		Queue:       NewQueue(b.messageTracker, receivedTracker),
-		receivers: []*amqp.Receiver{
-			b.outboxConn.receivers[1],
-		},
+		Queue:       NewQueue(receivedTracker),
+		receivers:   b.outboxConn.receivers[queue],
 	}
 
-	return queue
+	return receiveQueue
 }
 
-func (b *Bencher) CreateQueueEndpointInbox(trackID int) *ReceiveQueue {
+func (b *Bencher) CreateQueueEndpointInbox(trackID int, queue string) *ReceiveQueue {
 	inboxTracker := NewTrackable()
 	inboxTracker.Name = "Received in inbox"
-	inboxTracker.EstimatedEventSize = b.payloadSize
 	inboxTracker.Limit = b.payloadCount
 	b.tracker.Trackables[trackID] = inboxTracker
 
-	queue := &ReceiveQueue{
+	receiveQueue := &ReceiveQueue{
 		IdentifyMsg: HandleMadesInboxMessage,
-		Queue:       NewQueue(b.messageTracker, inboxTracker),
-		receivers: []*amqp.Receiver{
-			b.inboxConn.receivers[0],
-		},
+		Queue:       NewQueue(inboxTracker),
+		receivers:   b.inboxConn.receivers[queue],
 	}
 
-	return queue
+	return receiveQueue
 }
 
-func (b *Bencher) CreateQueueToolboxOutboxReply(trackID int) *ReceiveQueue {
+func (b *Bencher) CreateQueueToolboxOutboxReply(trackID int, queue string) *ReceiveQueue {
 	replyTracker := NewTrackable()
 	replyTracker.Name = "Received reply"
-	replyTracker.EstimatedEventSize = 100 // Roughly
 	replyTracker.Limit = b.payloadCount
 	b.tracker.Trackables[trackID] = replyTracker
 
-	queue := &ReceiveQueue{
+	receiveQueue := &ReceiveQueue{
 		IdentifyMsg: HandleToolboxReplyMessage,
-		Queue:       NewQueue(b.messageTracker, replyTracker),
-		receivers: []*amqp.Receiver{
-			b.outboxConn.receivers[0],
-		},
+		Queue:       NewQueue(replyTracker),
+		receivers:   b.outboxConn.receivers[queue],
 	}
 
-	return queue
+	return receiveQueue
 }
 
 func (b *Bencher) CleanQueues() {
+	if !b.cleanup {
+		zap.L().Info("Skipping queue cleanup")
+		return
+	}
 	receivers := []*amqp.Receiver{}
 	if b.outboxConn != nil && b.outboxConn.receivers != nil {
-		receivers = append(receivers, b.outboxConn.receivers...)
+		for _, recvs := range b.outboxConn.receivers {
+			receivers = append(receivers, recvs...)
+		}
 	}
 	if b.inboxConn != nil && b.inboxConn.receivers != nil {
-		receivers = append(receivers, b.inboxConn.receivers...)
+		for _, recvs := range b.inboxConn.receivers {
+			receivers = append(receivers, recvs...)
+		}
 	}
 	cleanReceivers(receivers...)
 }
 
 func (b *Bencher) ConfigureForEndpoint() {
 	b.outboxConnOpts = &AMQPConnOpts{
-		socketAddr: b.outboxSocketAddr,
-		sendQueues: []string{b.outbox},
-		recvQueues: []string{b.outboxReply, b.sendEvent, b.outbox},
+		socketAddr:  b.outboxSocketAddr,
+		connections: int(b.connections),
+		producers:   int(b.producers),
+		consumers:   int(b.consumers),
+		sendQueues:  []string{b.outbox},
+		recvQueues:  []string{b.outboxReply, b.sendEvent, b.outbox},
 	}
 	b.inboxConnOpts = &AMQPConnOpts{
-		socketAddr: b.inboxSocketAddr,
-		recvQueues: []string{b.inbox},
+		connections: int(b.connections),
+		producers:   int(b.producers),
+		consumers:   int(b.consumers),
+		socketAddr:  b.inboxSocketAddr,
+		recvQueues:  []string{b.inbox},
 	}
 
 	b.ConnectQueues()
 	b.CleanQueues()
 	// Close outbox receiver
-	_ = b.outboxConn.receivers[2].Close(context.Background())
+	b.outboxConn.receivers[b.outbox].Close()
 
 	b.ConfigureTracker(5, b.payloadSize)
-	b.messageTracker = NewMessageTracker()
-	ch := make(MessageEventListener, 10000)
+	var ch MessageEventListener
+	if b.producers > 1 {
+		ch = make(MessageEventListener, 1000)
+	}
 
-	outboxQueue := b.CreateQueueEndpointOutbox(b.outboxConn, 0, false, 0b1111)
+	outboxQueue := b.CreateQueueEndpointOutbox(b.outboxConn, 0, false, 0b1111, b.outbox)
 	outboxQueue.sendChan = ch
 
-	outboxReplyQueue := b.CreateQueueEndpointOutboxReply(1)
-	inboxQueue := b.CreateQueueEndpointInbox(2)
+	outboxReplyQueue := b.CreateQueueEndpointOutboxReply(1, b.outboxReply)
+	inboxQueue := b.CreateQueueEndpointInbox(2, b.inbox)
 
-	sendEventQueue := b.CreateQueueEndpointSendEvent(3)
+	sendEventQueue := b.CreateQueueEndpointSendEvent(3, b.sendEvent)
 	sendEventQueue.listenerType = 1 // receive event
 	sendEventQueue.listener = ch
 
@@ -251,26 +263,31 @@ func (b *Bencher) ConfigureForEndpoint() {
 
 func (b *Bencher) ConfigureForEndpointTracing() {
 	b.outboxConnOpts = &AMQPConnOpts{
-		socketAddr: b.outboxSocketAddr,
-		sendQueues: []string{b.outbox},
-		recvQueues: []string{b.outboxReply, b.sendEvent, b.outbox},
+		connections: int(b.connections),
+		producers:   int(b.producers),
+		consumers:   int(b.consumers),
+		socketAddr:  b.outboxSocketAddr,
+		sendQueues:  []string{b.outbox},
+		recvQueues:  []string{b.outboxReply, b.sendEvent, b.outbox},
 	}
 
 	b.ConnectQueues()
 	b.CleanQueues()
 	// Close outbox receiver
-	_ = b.outboxConn.receivers[2].Close(context.Background())
+	b.outboxConn.receivers[b.outbox].Close()
 
 	b.ConfigureTracker(3, 1)
-	b.messageTracker = NewMessageTracker()
-	ch := make(MessageEventListener, 10000)
+	var ch MessageEventListener
+	if b.producers > 1 {
+		ch = make(MessageEventListener, 1000)
+	}
 
-	outboxQueue := b.CreateQueueEndpointOutbox(b.outboxConn, 0, true, 0b111)
+	outboxQueue := b.CreateQueueEndpointOutbox(b.outboxConn, 0, true, 0b111, b.outbox)
 	outboxQueue.sendChan = ch
 
-	outboxReplyQueue := b.CreateQueueEndpointOutboxReply(1)
+	outboxReplyQueue := b.CreateQueueEndpointOutboxReply(1, b.outboxReply)
 
-	sendEventQueue := b.CreateQueueEndpointSendEventTracing(2)
+	sendEventQueue := b.CreateQueueEndpointSendEventTracing(2, b.sendEvent)
 	sendEventQueue.listener = ch
 
 	b.queues = &Queues{
@@ -283,23 +300,34 @@ func (b *Bencher) ConfigureForEndpointTracing() {
 }
 
 func (b *Bencher) ConfigureForAMQP() {
+	b.outboxConnOpts = &AMQPConnOpts{
+		connections: int(b.connections),
+		producers:   int(b.producers),
+		consumers:   int(b.consumers),
+		socketAddr:  b.inboxSocketAddr,
+		sendQueues:  []string{b.inbox},
+	}
 	b.inboxConnOpts = &AMQPConnOpts{
-		socketAddr: b.inboxSocketAddr,
-		sendQueues: []string{b.inbox},
-		recvQueues: []string{b.inbox},
+		connections: int(b.connections),
+		producers:   int(b.producers),
+		consumers:   int(b.consumers),
+		socketAddr:  b.inboxSocketAddr,
+		recvQueues:  []string{b.inbox},
 	}
 
 	b.ConnectQueues()
 	b.CleanQueues()
 
 	b.ConfigureTracker(2, b.payloadSize)
-	b.messageTracker = NewMessageTracker()
-	ch := make(MessageEventListener, 10000)
+	var ch MessageEventListener
+	if b.producers > 1 {
+		ch = make(MessageEventListener, 1000)
+	}
 
-	outboxQueue := b.CreateQueueEndpointOutbox(b.inboxConn, 0, false, 0b10)
+	outboxQueue := b.CreateQueueEndpointOutbox(b.outboxConn, 0, false, 0b10, b.inbox)
 	outboxQueue.sendChan = ch
 
-	inboxQueue := b.CreateQueueEndpointInbox(1)
+	inboxQueue := b.CreateQueueEndpointInbox(1, b.inbox)
 	inboxQueue.listener = ch
 
 	b.queues = &Queues{
@@ -310,30 +338,38 @@ func (b *Bencher) ConfigureForAMQP() {
 }
 func (b *Bencher) ConfigureForToolbox() {
 	b.outboxConnOpts = &AMQPConnOpts{
-		socketAddr: b.outboxSocketAddr,
-		sendQueues: []string{b.outbox},
-		recvQueues: []string{b.outboxReply, b.outbox},
+		connections: int(b.connections),
+		producers:   int(b.producers),
+		consumers:   int(b.consumers),
+		socketAddr:  b.outboxSocketAddr,
+		sendQueues:  []string{b.outbox},
+		recvQueues:  []string{b.outboxReply, b.outbox},
 	}
 	b.inboxConnOpts = &AMQPConnOpts{
-		socketAddr: b.inboxSocketAddr,
-		recvQueues: []string{b.inbox},
+		connections: int(b.connections),
+		producers:   int(b.producers),
+		consumers:   int(b.consumers),
+		socketAddr:  b.inboxSocketAddr,
+		recvQueues:  []string{b.inbox},
 	}
 
 	b.ConnectQueues()
 	b.CleanQueues()
 	// Close outbox receiver
-	_ = b.outboxConn.receivers[1].Close(context.Background())
+	b.outboxConn.receivers[b.outbox].Close()
 
 	b.ConfigureTracker(3, b.payloadSize)
-	b.messageTracker = NewMessageTracker()
-	ch := make(MessageEventListener, 10000)
+	var ch MessageEventListener
+	if b.producers > 1 {
+		ch = make(MessageEventListener, 1000)
+	}
 
-	outboxQueue := b.CreateQueueEndpointOutbox(b.outboxConn, 0, false, 0b11)
+	outboxQueue := b.CreateQueueEndpointOutbox(b.outboxConn, 0, false, 0b11, b.outbox)
 	outboxQueue.sendChan = ch
 
-	inboxQueue := b.CreateQueueEndpointInbox(1)
+	inboxQueue := b.CreateQueueEndpointInbox(1, b.inbox)
 
-	outboxReplyQueue := b.CreateQueueToolboxOutboxReply(2)
+	outboxReplyQueue := b.CreateQueueToolboxOutboxReply(2, b.outboxReply)
 	outboxReplyQueue.listener = ch
 
 	b.queues = &Queues{
@@ -410,16 +446,10 @@ func (bencher *Bencher) startBenching() {
 
 func (bencher *Bencher) close() {
 	if bencher.outboxConn != nil {
-		err := bencher.outboxConn.Close()
-		if err != nil {
-			log.Printf("unable to close outbox receiver amqp connection. err: %s\n", err.Error())
-		}
+		bencher.outboxConn.Close()
 	}
 
 	if bencher.inboxConn != nil {
-		err := bencher.inboxConn.Close()
-		if err != nil {
-			log.Printf("unable to close inbox sender amqp connection. err: %s\n", err.Error())
-		}
+		bencher.inboxConn.Close()
 	}
 }

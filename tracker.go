@@ -9,40 +9,27 @@ import (
 	"time"
 )
 
-type MessageTracker struct {
-	m        sync.Mutex
-	Messages map[string]*MessageIdent
+type MessageID struct {
+	TestID       string
+	SequenceID   uint64
+	CreationTime time.Time
 }
 
-func NewMessageTracker() *MessageTracker {
-	return &MessageTracker{
-		Messages: map[string]*MessageIdent{},
+func CreateMsgID(ident MessageID) string {
+	return fmt.Sprintf("%s-%d-%d", ident.TestID, ident.SequenceID, ident.CreationTime.UnixNano())
+}
+
+func ExtractMsgID(messageID string) (ident MessageID, err error) {
+	var unixNano int64
+	n, err := fmt.Sscanf(messageID, "%8s-%d-%d", &ident.TestID, &ident.SequenceID, &unixNano)
+	if err != nil {
+		return MessageID{}, err
 	}
-}
-
-func (m *MessageTracker) Add(id string, msg *MessageIdent) {
-	m.m.Lock()
-	defer m.m.Unlock()
-	m.Messages[id] = msg
-}
-
-func (m *MessageTracker) Get(id string) *MessageIdent {
-	m.m.Lock()
-	defer m.m.Unlock()
-	return m.Messages[id]
-}
-
-func (m *MessageTracker) Delete(msgID string) {
-	m.m.Lock()
-	defer m.m.Unlock()
-	delete(m.Messages, msgID)
-}
-
-type MessageIdent struct {
-	ID          uint64
-	Created     time.Time
-	Count       uint8
-	EventsFlags int
+	if n != 3 {
+		return MessageID{}, fmt.Errorf("invalid messageID format")
+	}
+	ident.CreationTime = time.Unix(0, unixNano)
+	return ident, nil
 }
 
 type Tracker struct {
@@ -122,15 +109,14 @@ func (t *Tracker) BenchResults(w io.Writer) {
 }
 
 type Trackable struct {
-	m                  sync.Mutex
-	Name               string
-	Stats              FlightTimeStats
-	Limit              uint64
-	Completed          bool
-	CompletedLock      sync.Mutex
-	Start              time.Time
-	End                time.Time
-	EstimatedEventSize uint64
+	m             sync.Mutex
+	Name          string
+	Stats         FlightTimeStats
+	Limit         uint64
+	Completed     bool
+	CompletedLock sync.Mutex
+	Start         time.Time
+	End           time.Time
 }
 
 func NewTrackable() *Trackable {
@@ -141,13 +127,15 @@ func NewTrackable() *Trackable {
 	return t
 }
 
-func (t *Trackable) Add(duration time.Duration) {
-	t.Stats.Add(duration)
+func (t *Trackable) Add(duration time.Duration, size uint64) {
+	t.Stats.Add(duration, size)
 	t.Stats.m.Lock()
-	if t.Stats.count >= t.Limit && !t.Completed {
-		t.End = time.Now()
-		t.Completed = true
-		t.CompletedLock.Unlock()
+	if t.Limit > 0 {
+		if t.Stats.count >= t.Limit && !t.Completed {
+			t.End = time.Now()
+			t.Completed = true
+			t.CompletedLock.Unlock()
+		}
 	}
 	t.Stats.m.Unlock()
 }
@@ -173,7 +161,7 @@ func (t *Trackable) BenchResults(w io.Writer) {
 	c := t.Stats.count
 	duration := t.Duration()
 	msgsPerSec := float64(c) / duration.Seconds()
-	throughputData := float64(c) / duration.Seconds() * float64(t.EstimatedEventSize) / 1000000
+	throughputData := (float64(t.Stats.TotalBytes) / duration.Seconds()) / 1000000
 	avg := t.Stats.Average
 	median := t.Stats.Median
 

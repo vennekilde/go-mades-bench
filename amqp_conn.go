@@ -6,12 +6,17 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/Azure/go-amqp"
 )
 
 type AMQPConnOpts struct {
 	socketAddr string
+
+	connections int
+	producers   int
+	consumers   int
 
 	sendQueues []string
 	recvQueues []string
@@ -20,39 +25,71 @@ type AMQPConnOpts struct {
 	password string
 }
 
-type AMQPConn struct {
-	conn      *amqp.Conn
-	senders   []*amqp.Sender
-	receivers []*amqp.Receiver
+type amqpSenders []*amqp.Sender
+
+func (r amqpSenders) Close() {
+	for _, senders := range r {
+		err := senders.Close(context.Background())
+		if err != nil {
+			log.Printf("unable to close sender amqp connection. err: %s\n", err.Error())
+		}
+	}
 }
 
-func newAMQPConn(opts *AMQPConnOpts) (conn *AMQPConn, err error) {
-	ctx := context.Background()
-	conn = &AMQPConn{}
+type amqpReceivers []*amqp.Receiver
 
-	// Create outboxClient
-	connOpts := amqp.ConnOptions{
-		SASLType: amqp.SASLTypePlain(opts.username, opts.password),
-	}
-	if strings.HasPrefix(opts.socketAddr, "amqps://") {
-		// #nosec G402 - Ignore InsecureSkipVerify: true. This is a benchmark tool, no need to enforce strict security checking
-		connOpts.TLSConfig = &tls.Config{
-			InsecureSkipVerify: true,
-		}
-	}
-
-	conn.conn, err = amqp.Dial(ctx, opts.socketAddr, &connOpts)
-	if err != nil {
-		return nil, fmt.Errorf("Dialing AMQP server: %w", err)
-	}
-
-	if len(opts.sendQueues) > 0 {
-		sendSession, err := conn.conn.NewSession(context.Background(), &amqp.SessionOptions{})
+func (r amqpReceivers) Close() {
+	for _, receiver := range r {
+		err := receiver.Close(context.Background())
 		if err != nil {
-			return nil, fmt.Errorf("Creating AMQP sender session: %w", err)
+			log.Printf("unable to close receiver amqp connection. err: %s\n", err.Error())
 		}
+	}
+}
 
-		for _, queue := range opts.sendQueues {
+type AMQPConn struct {
+	conns     []*amqp.Conn
+	senders   map[string]amqpSenders
+	receivers map[string]amqpReceivers
+}
+
+func newAMQPConn(opts *AMQPConnOpts) (c *AMQPConn, err error) {
+	if opts.connections == 0 {
+		opts.connections = opts.producers + opts.consumers
+	}
+	if opts.connections > (opts.producers*len(opts.sendQueues))+(opts.consumers*len(opts.recvQueues)) {
+		opts.connections = (opts.producers * len(opts.sendQueues)) + (opts.consumers * len(opts.recvQueues))
+	}
+	c = &AMQPConn{
+		conns:     make([]*amqp.Conn, opts.connections),
+		senders:   make(map[string]amqpSenders),
+		receivers: make(map[string]amqpReceivers),
+	}
+
+	// Create connections
+	for i := range opts.connections {
+		conn, err := c.createConnection(opts)
+		if err != nil {
+			return nil, err
+		}
+		c.conns[i] = conn
+		log.Printf("created amqp connection: %s", opts.socketAddr)
+	}
+
+	connIndex := -1
+	// Create sessions
+	for _, queue := range opts.sendQueues {
+		for range opts.producers {
+			connIndex++
+			if connIndex >= opts.connections {
+				connIndex = 0
+			}
+			conn := c.conns[connIndex]
+			sendSession, err := conn.NewSession(context.Background(), &amqp.SessionOptions{})
+			if err != nil {
+				return nil, fmt.Errorf("Creating AMQP sender session: %w", err)
+			}
+
 			// Create outbox sender
 			sender, err := sendSession.NewSender(
 				context.Background(),
@@ -73,17 +110,23 @@ func newAMQPConn(opts *AMQPConnOpts) (conn *AMQPConn, err error) {
 			if err != nil {
 				return nil, fmt.Errorf("Creating sender link: %w", err)
 			}
-			conn.senders = append(conn.senders, sender)
+			c.senders[queue] = append(c.senders[queue], sender)
+			log.Printf("created sender: %s on connection %d", queue, connIndex)
 		}
 	}
 
-	if len(opts.recvQueues) > 0 {
-		recvSession, err := conn.conn.NewSession(context.Background(), &amqp.SessionOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("Creating AMQP outbox receive session: %w", err)
-		}
+	for _, queue := range opts.recvQueues {
+		for range opts.consumers {
+			connIndex++
+			if connIndex >= opts.connections {
+				connIndex = 0
+			}
+			conn := c.conns[connIndex]
+			recvSession, err := conn.NewSession(context.Background(), &amqp.SessionOptions{})
+			if err != nil {
+				return nil, fmt.Errorf("Creating AMQP outbox receive session: %w", err)
+			}
 
-		for _, queue := range opts.recvQueues {
 			// Create outbox reply receiver
 			receiver, err := recvSession.NewReceiver(
 				context.Background(),
@@ -105,26 +148,47 @@ func newAMQPConn(opts *AMQPConnOpts) (conn *AMQPConn, err error) {
 			if err != nil {
 				return nil, fmt.Errorf("Creating receiver link: %w", err)
 			}
-			conn.receivers = append(conn.receivers, receiver)
+			c.receivers[queue] = append(c.receivers[queue], receiver)
+			log.Printf("created receiver: %s on connection %d", queue, connIndex)
 		}
 	}
 
+	return c, nil
+}
+
+func (c *AMQPConn) createConnection(opts *AMQPConnOpts) (*amqp.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// Create outboxClient
+	connOpts := amqp.ConnOptions{
+		SASLType: amqp.SASLTypePlain(opts.username, opts.password),
+	}
+	if strings.HasPrefix(opts.socketAddr, "amqps://") {
+		// #nosec G402 - Ignore InsecureSkipVerify: true. This is a benchmark tool, no need to enforce strict security checking
+		connOpts.TLSConfig = &tls.Config{
+			InsecureSkipVerify: true,
+		}
+	}
+
+	conn, err := amqp.Dial(ctx, opts.socketAddr, &connOpts)
+	if err != nil {
+		return nil, fmt.Errorf("Dialing AMQP server: %w", err)
+	}
 	return conn, nil
 }
 
-func (conn *AMQPConn) Close() error {
-	for _, sender := range conn.senders {
-		err := sender.Close(context.Background())
-		if err != nil {
-			log.Printf("unable to close sender amqp connection. err: %s\n", err.Error())
-		}
+func (c *AMQPConn) Close() {
+	for _, senders := range c.senders {
+		senders.Close()
 	}
-	for _, receiver := range conn.receivers {
-		err := receiver.Close(context.Background())
-		if err != nil {
-			log.Printf("unable to close receiver amqp connection. err: %s\n", err.Error())
-		}
+	for _, receivers := range c.receivers {
+		receivers.Close()
 	}
 
-	return conn.conn.Close()
+	for _, conn := range c.conns {
+		err := conn.Close()
+		if err != nil {
+			log.Printf("unable to close amqp connection. err: %s\n", err.Error())
+		}
+	}
 }

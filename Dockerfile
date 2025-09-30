@@ -1,6 +1,6 @@
 # Build args
 ARG BIN_NAME=go-mades-bench
-ARG GO_VERSION=1.22
+ARG GO_VERSION=1.25
 
 FROM golang:${GO_VERSION}-alpine AS build
 

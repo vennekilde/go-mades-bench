@@ -1,9 +1,9 @@
 module github.com/vennekilde/go-mades-bench
 
-go 1.21.0
+go 1.25.1
 
 // Required for AMQP
-require github.com/Azure/go-amqp v1.0.5
+require github.com/Azure/go-amqp v1.5.0
 
 require (
 	github.com/google/uuid v1.6.0

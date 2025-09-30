@@ -6,7 +6,6 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"runtime"
 	"syscall"
 
 	"go.uber.org/zap"
@@ -30,10 +29,15 @@ func main() {
 	flag.Uint64Var(&bencher.payloadSize, "size", 1000000, "Incompressible payload size to generate") //1000000 = 1mb,
 	flag.Uint64Var(&bencher.payloadCount, "n", 10000, "Number of messages to send")
 	flag.Uint64Var(&bencher.maxInTransit, "max-in-transit", 1000, "Max messages allowed in transit. max-in-transit <= 0 means unlimited")
-	flag.Uint64Var(&bencher.goroutines, "goroutines", uint64(runtime.NumCPU()), "Number of go routines to use when sending")
+	flag.Uint64Var(&bencher.connections, "connections", 0, "Number of connections")
+	flag.Uint64Var(&bencher.goroutines, "goroutines", 2, "Number of go routines per producers")
+	flag.Uint64Var(&bencher.producers, "producers", 1, "Number of go routines to use when sending")
+	flag.Uint64Var(&bencher.consumers, "consumers", 1, "Number of go routines to use when sending")
 	flag.StringVar(&bencher.receiverCode, "receiver", "ecp-endpoint", "Receiver Component Code")
 	flag.StringVar(&bencher.messageType, "message-type", "TEST-MESSAGE", "Message type to send messages with")
 	flag.BoolVar(&bencher.durable, "durable", true, "Should AMQP messages sent to the API broker be persisted")
+	flag.BoolVar(&bencher.fullyRandom, "random", false, "Create fully randomized messages, instead of only slightly modifying a random message each time it is sent")
+	flag.BoolVar(&bencher.cleanup, "cleanup", true, "Cleanup queues before starting the benchmark")
 
 	flag.StringVar(&bencher.sendEvent, "outbox-send-event", "ecp.endpoint.send.event", "send event queue")
 	flag.StringVar(&bencher.outboxReply, "outbox-reply", "ecp.endpoint.outbox.reply", "outbox reply queue")

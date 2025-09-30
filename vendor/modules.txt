@@ -1,4 +1,4 @@
-# github.com/Azure/go-amqp v1.0.5
+# github.com/Azure/go-amqp v1.5.0
 ## explicit; go 1.18
 github.com/Azure/go-amqp
 github.com/Azure/go-amqp/internal/bitmap

@@ -2,15 +2,25 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log"
 	"math/rand"
 	"sync/atomic"
 	"time"
 
 	"github.com/Azure/go-amqp"
-	"github.com/google/uuid"
 	"go.uber.org/zap"
+)
+
+type MsgType int
+
+const (
+	MsgTypeTracing   MsgType = 0
+	MsgTypeOutbox    MsgType = 0
+	MsgTypeInbox     MsgType = 0
+	MsgTypeReply     MsgType = 0
+	MsgTypeDelivered MsgType = 0
+	MsgTypeReceived  MsgType = 1
 )
 
 type Queues struct {
@@ -27,128 +37,91 @@ func (bq *Queues) Start() {
 }
 
 type Queue struct {
-	Trackables     []*Trackable
-	listener       MessageEventListener
-	listenerType   int
-	MessageTracker *MessageTracker
+	Trackables   []*Trackable
+	listener     MessageEventListener
+	listenerType MsgType
 }
 
-func NewQueue(msgTracker *MessageTracker, trackables ...*Trackable) Queue {
+func NewQueue(trackables ...*Trackable) Queue {
 	queue := Queue{
-		Trackables:     trackables,
-		MessageTracker: msgTracker,
+		Trackables: trackables,
 	}
 
 	return queue
 }
 
-func (q *Queue) onMessage(trackableType int, msg *MessageIdent, msgID string) {
-	if msg != nil {
-		if q.listener != nil && q.listenerType == trackableType {
-			q.listener <- msg.ID
-		}
-		dur := time.Since(msg.Created)
-		q.Trackables[trackableType].Add(dur)
+func (q *Queue) onMessage(msgID MessageID, msgType MsgType, msg *amqp.Message) {
+	dur := time.Since(msgID.CreationTime)
+	var size uint64
+	if msg != nil && len(msg.Data) > 0 {
+		size = uint64(len(msg.Data[0]))
 	}
+	if q.listener != nil && q.listenerType == msgType {
+		q.listener <- msgID.SequenceID
+	}
+	q.Trackables[msgType].Add(dur, size)
 }
 
-type MsgCreator = func(id uint64, size uint64) (*amqp.Message, string, *MessageIdent)
-type MessageEventListener chan uint64
-
-type SenderQueue struct {
-	Queue
-	PayloadSize uint64
-	CreateMsg   MsgCreator
-
-	sender      *amqp.Sender
-	senderCount int
-	sendChan    MessageEventListener
-
-	maxUnacknowledged uint64
+type MsgCreator interface {
+	New() *amqp.Message
+	Fill(msg *amqp.Message, id uint64) MessageID
 }
 
-func (s *SenderQueue) Start() {
-	var n atomic.Uint64
-	limit := s.Queue.Trackables[0].Limit
+type MadesMsgCreator struct {
+	testID       string
+	size         int
+	receiverCode string
+	messageType  string
+	eventFlags   int
+	isTracing    bool
+	durable      bool
+	fullyRandom  bool
+}
 
-	for i := 0; i < s.senderCount; i++ {
-		go func() {
-			for {
-				<-s.sendChan
-				id := n.Add(1)
-				if id > limit && limit > 0 {
-					for {
-						// empty queue
-						<-s.sendChan
-					}
-				}
-				s.Send(id)
-			}
-		}()
+func (c *MadesMsgCreator) New() *amqp.Message {
+	payload := make([]byte, c.size)
+	fillPayloadWithData(payload)
+
+	msg := &amqp.Message{
+		Data: [][]byte{payload},
+		ApplicationProperties: map[string]interface{}{
+			"receiverCode":      c.receiverCode,
+			"messageType":       c.messageType,
+			"businessType":      c.messageType,
+			"isTracingMessage":  c.isTracing,
+			"senderApplication": "Go-MADES-Bench",
+		},
+		Properties: &amqp.MessageProperties{},
+		Header: &amqp.MessageHeader{
+			Durable: c.durable,
+		},
 	}
 
-	if s.maxUnacknowledged > 0 {
-		toSendNow := s.maxUnacknowledged
-		if limit > 0 && toSendNow > limit {
-			toSendNow = limit
-		}
-		for i := uint64(0); i < toSendNow; i++ {
-			s.sendChan <- i
-		}
+	return msg
+}
+
+func (c *MadesMsgCreator) Fill(msg *amqp.Message, id uint64) MessageID {
+	if c.fullyRandom {
+		fillPayloadWithData(msg.Data[0])
 	} else {
-		for i := uint64(0); i < limit; i++ {
-			s.sendChan <- i
+		// randomize a few bytes
+		for range 5 {
+			msg.Data[0][rand.Intn(len(msg.Data[0]))] = byte(rand.Uint32())
 		}
 	}
-}
 
-func (s *SenderQueue) Send(id uint64) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)
-	defer cancel()
-	msg, baMsgId, msgIdent := s.CreateMsg(id, s.PayloadSize)
-	s.MessageTracker.Add(baMsgId, msgIdent)
-	err := s.sender.Send(ctx, msg, nil)
-	if err != nil {
-		panic(err)
+	creationTime := time.Now()
+	msgID := MessageID{
+		TestID:       c.testID,
+		SequenceID:   id,
+		CreationTime: creationTime,
 	}
-	s.Queue.onMessage(0, msgIdent, baMsgId)
-}
+	baMessageID := CreateMsgID(msgID)
+	msg.ApplicationProperties["baMessageID"] = baMessageID
+	msg.Properties.CreationTime = &creationTime
+	msg.Properties.CorrelationID = baMessageID
 
-func CreateMadesMsgCreator(receiverCode string, messageType string, isTracing bool, eventFlags int, durable bool) MsgCreator {
-	testID := uuid.New().String()
-	return func(id uint64, size uint64) (*amqp.Message, string, *MessageIdent) {
-		payload := make([]byte, size)
-		fillPayloadWithData(payload)
-
-		creationTime := time.Now()
-		baMessageID := fmt.Sprintf("%d-%s", id, testID)
-		msg := &amqp.Message{
-			Data: [][]byte{payload},
-			ApplicationProperties: map[string]interface{}{
-				"receiverCode":      receiverCode,
-				"messageType":       messageType,
-				"businessType":      messageType,
-				"baMessageID":       baMessageID,
-				"isTracingMessage":  isTracing,
-				"senderApplication": "Go-MADES-Bench",
-			},
-			Properties: &amqp.MessageProperties{
-				CreationTime:  &creationTime,
-				CorrelationID: baMessageID,
-			},
-			Header: &amqp.MessageHeader{
-				Durable: durable,
-			},
-		}
-
-		msgIdent := &MessageIdent{
-			ID:          id,
-			Created:     creationTime,
-			EventsFlags: eventFlags,
-		}
-
-		return msg, baMessageID, msgIdent
-	}
+	return msgID
 }
 
 func fillPayloadWithData(data []byte) {
@@ -160,9 +133,79 @@ func fillPayloadWithData(data []byte) {
 	}
 }
 
+type MessageEventListener chan uint64
+
+type SenderQueue struct {
+	Queue
+	MsgCreator MsgCreator
+
+	senders    []*amqp.Sender
+	goroutines int
+	sendChan   MessageEventListener
+
+	maxUnacknowledged uint64
+}
+
+func (s *SenderQueue) Start() {
+	var n atomic.Uint64
+	limit := s.Queue.Trackables[MsgTypeOutbox].Limit
+
+	for i := 0; i < len(s.senders); i++ {
+		for k := range s.goroutines {
+			log.Printf("starting sender: %d, using sender %d", i*s.goroutines+k, i%len(s.senders))
+			go func(id int) {
+				sender := s.senders[id%len(s.senders)]
+				msg := s.MsgCreator.New()
+				for {
+					<-s.sendChan
+					id := n.Add(1)
+					if id > limit && limit > 0 {
+						for {
+							// empty queue
+							<-s.sendChan
+						}
+					}
+					s.Send(sender, id, msg)
+				}
+			}(i)
+		}
+	}
+
+	if s.sendChan != nil {
+		if s.maxUnacknowledged > 0 {
+			toSendNow := s.maxUnacknowledged
+			if limit > 0 && toSendNow > limit {
+				toSendNow = limit
+			}
+			for i := uint64(0); i < toSendNow; i++ {
+				s.sendChan <- i
+			}
+		} else {
+			initialMsgs := limit
+			if initialMsgs <= 0 {
+				// Max uint64ubhyg fg
+				initialMsgs = ^uint64(0)
+			}
+			for i := uint64(0); i < initialMsgs; i++ {
+				s.sendChan <- i
+			}
+		}
+	}
+}
+
+func (s *SenderQueue) Send(sender *amqp.Sender, id uint64, msg *amqp.Message) {
+	ctx := context.Background()
+	msgID := s.MsgCreator.Fill(msg, id)
+	err := sender.Send(ctx, msg, nil)
+	if err != nil {
+		panic(err)
+	}
+	s.Queue.onMessage(msgID, MsgTypeOutbox, msg)
+}
+
 type ReceiveQueue struct {
 	Queue
-	IdentifyMsg func(messageTracker *MessageTracker, msg *amqp.Message) (*MessageIdent, string, int, uint)
+	IdentifyMsg func(msg *amqp.Message) (MessageID, MsgType, error)
 	receivers   []*amqp.Receiver
 }
 
@@ -174,7 +217,7 @@ func (r *ReceiveQueue) Start() {
 				// Receive next message
 				msg, err := receiver.Receive(ctx, nil)
 				if err != nil {
-					if r.Trackables[0].Completed {
+					if r.Trackables[MsgTypeOutbox].Completed {
 						break
 					}
 					zap.L().Fatal("Reading message from AMQP", zap.Error(err))
@@ -191,108 +234,80 @@ func (r *ReceiveQueue) Start() {
 }
 
 func (r *ReceiveQueue) ReceiveMessage(msg *amqp.Message) {
-	msgIdent, msgID, trackableType, eventID := r.IdentifyMsg(r.Queue.MessageTracker, msg)
-	if msgIdent == nil {
-		zap.L().Warn("unknown message", zap.Any("applicationProperties", msg.ApplicationProperties), zap.Any("properties", msg.Properties))
-		goto skipTracking
-	}
-	if hasBit(msgIdent.EventsFlags, eventID) {
-		// only send to listener, if not already registered
-		r.Queue.onMessage(trackableType, msgIdent, msgID)
-	} else {
-		zap.L().Warn("received msg more than once", zap.Any("applicationProperties", msg.ApplicationProperties), zap.Any("properties", msg.Properties))
+	msgId, msgType, err := r.IdentifyMsg(msg)
+	if err != nil {
+		zap.L().Warn("unknown message", zap.Any("applicationProperties", msg.ApplicationProperties), zap.Any("properties", msg.Properties), zap.Error(err))
 	}
 
-	// Track message events
-	msgIdent.EventsFlags = clearBit(msgIdent.EventsFlags, eventID)
-	if msgIdent.EventsFlags == 0 {
-		r.MessageTracker.Delete(msgID)
-	}
-
-skipTracking:
-	if msg.ApplicationProperties["errorCode"] != nil {
-		zap.L().Error("received message error code",
-			zap.String("msgID", msgID),
-			zap.Any("msgIdent", msgIdent),
-			zap.Any("ApplicationProperties", msg.ApplicationProperties))
-	}
+	// only send to listener, if not already registered
+	r.Queue.onMessage(msgId, msgType, msg)
 }
 
-func identifyMsgByCorrelationID(messageTracker *MessageTracker, msg *amqp.Message) (*MessageIdent, string) {
-	// Correlation id is used for outbox.reply events
-	if msg.Properties == nil || msg.Properties.CorrelationID == nil {
-		return nil, ""
-	}
-
-	if msg.ApplicationProperties["errorCode"] != nil {
-		zap.L().Panic("received message error code", zap.Any("ApplicationProperties", msg.ApplicationProperties))
-	}
-
-	correlationID := msg.Properties.CorrelationID.(string)
-	msgID := msg.ApplicationProperties["messageID"].(string)
-	msgIdent := messageTracker.Get(correlationID)
-	messageTracker.Add(msgID, msgIdent)
-	messageTracker.Delete(correlationID)
-
-	return msgIdent, msgID
-}
-
-func identifyMsgByBaMsgID(messageTracker *MessageTracker, msg *amqp.Message) (*MessageIdent, string) {
+func identifyMsg(msg *amqp.Message) (MessageID, error) {
 	baMsgID, ok := msg.ApplicationProperties["baMessageID"].(string)
-	if !ok {
-		return nil, ""
+	if ok {
+		msgIdent, err := ExtractMsgID(baMsgID)
+		if err == nil {
+			return msgIdent, nil
+		}
 	}
-	msgIdent := messageTracker.Get(baMsgID)
 
-	return msgIdent, baMsgID
-}
-
-func identifyMsgByMsgID(messageTracker *MessageTracker, msg *amqp.Message) (*MessageIdent, string) {
-	msgID, ok := msg.ApplicationProperties["messageID"].(string)
-	if !ok {
-		return nil, ""
+	if msg.Properties != nil && msg.Properties.CorrelationID != nil {
+		baMsgID, ok = msg.Properties.CorrelationID.(string)
+		if ok {
+			msgIdent, err := ExtractMsgID(baMsgID)
+			if err == nil {
+				return msgIdent, nil
+			}
+		}
 	}
-	msgIdent := messageTracker.Get(msgID)
 
-	return msgIdent, msgID
+	return MessageID{}, errors.New("unable to identify message")
 }
 
-func HandleMadesReplyMessage(messageTracker *MessageTracker, msg *amqp.Message) (*MessageIdent, string, int, uint) {
-	msgIdent, msgID := identifyMsgByCorrelationID(messageTracker, msg)
-	return msgIdent, msgID, 0, 0
-}
-
-func HandleToolboxReplyMessage(messageTracker *MessageTracker, msg *amqp.Message) (*MessageIdent, string, int, uint) {
-	msgIdent, msgID := identifyMsgByBaMsgID(messageTracker, msg)
-	return msgIdent, msgID, 0, 0
-}
-
-func HandleMadesInboxMessage(messageTracker *MessageTracker, msg *amqp.Message) (*MessageIdent, string, int, uint) {
-	msgIdent, msgID := identifyMsgByBaMsgID(messageTracker, msg)
-	if msgIdent == nil {
-		msgIdent, msgID = identifyMsgByMsgID(messageTracker, msg)
+func HandleMadesReplyMessage(msg *amqp.Message) (MessageID, MsgType, error) {
+	msgIdent, err := identifyMsg(msg)
+	if err != nil {
+		return MessageID{}, 0, err
 	}
-	return msgIdent, msgID, 0, 1
+	return msgIdent, MsgTypeReply, nil
 }
 
-func HandleMadesSendEventMessage(messageTracker *MessageTracker, msg *amqp.Message) (*MessageIdent, string, int, uint) {
-	msgIdent, msgID := identifyMsgByBaMsgID(messageTracker, msg)
-	if msgIdent == nil {
-		msgIdent, msgID = identifyMsgByMsgID(messageTracker, msg)
+func HandleToolboxReplyMessage(msg *amqp.Message) (MessageID, MsgType, error) {
+	msgIdent, err := identifyMsg(msg)
+	if err != nil {
+		return MessageID{}, 0, err
 	}
+	return msgIdent, MsgTypeReply, nil
+}
+
+func HandleMadesInboxMessage(msg *amqp.Message) (MessageID, MsgType, error) {
+	msgIdent, err := identifyMsg(msg)
+	if err != nil {
+		return MessageID{}, 0, err
+	}
+	return msgIdent, MsgTypeInbox, nil
+}
+
+func HandleMadesSendEventMessage(msg *amqp.Message) (MessageID, MsgType, error) {
+	msgIdent, err := identifyMsg(msg)
+	if err != nil {
+		return MessageID{}, 0, err
+	}
+
 	if msg.Value != nil {
 		switch msg.Value.(string) {
 		case "DELIVERED":
-			return msgIdent, msgID, 0, 2
+			return msgIdent, MsgTypeDelivered, nil
 		case "RECEIVED":
-			return msgIdent, msgID, 1, 3
+			return msgIdent, MsgTypeReceived, nil
 		case "TRACING":
-			return msgIdent, msgID, 0, 4
+			return msgIdent, MsgTypeTracing, nil
 		default:
 			zap.L().Warn("unknown send event value",
-				zap.String("msgID", msgID),
+				zap.Any("msgID", msgIdent),
 				zap.Any("value", msg.Value))
 		}
 	}
-	return nil, "", 0, 0
+	return MessageID{}, 0, errors.New("unknown message type")
 }

@@ -6,11 +6,12 @@ import (
 )
 
 type FlightTimeStats struct {
-	m       sync.Mutex
-	buckets SortedMap[uint64, uint64]
-	count   uint64
-	Average time.Duration
-	Median  time.Duration
+	m          sync.Mutex
+	buckets    SortedMap[uint64, uint64]
+	count      uint64
+	Average    time.Duration
+	Median     time.Duration
+	TotalBytes uint64
 }
 
 func NewFlightTimeStats() FlightTimeStats {
@@ -25,7 +26,7 @@ func (f *FlightTimeStats) Count() uint64 {
 	return f.count
 }
 
-func (f *FlightTimeStats) Add(duration time.Duration) {
+func (f *FlightTimeStats) Add(duration time.Duration, size uint64) {
 	// Add to bucket for fast median calculation
 	durAsInt := uint64(duration.Milliseconds())
 	f.m.Lock()
@@ -36,6 +37,7 @@ func (f *FlightTimeStats) Add(duration time.Duration) {
 	// Avg calculation
 	f.count++
 	f.Average += (duration - f.Average) / time.Duration(f.count)
+	f.TotalBytes += size
 }
 
 func (f *FlightTimeStats) calcMedian() {
