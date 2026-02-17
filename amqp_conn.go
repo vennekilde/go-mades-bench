@@ -60,6 +60,12 @@ func newAMQPConn(opts *AMQPConnOpts) (c *AMQPConn, err error) {
 	if opts.connections > (opts.producers*len(opts.sendQueues))+(opts.consumers*len(opts.recvQueues)) {
 		opts.connections = (opts.producers * len(opts.sendQueues)) + (opts.consumers * len(opts.recvQueues))
 	}
+	if len(opts.sendQueues) > 0 && opts.producers == 0 {
+		opts.producers = 1
+	}
+	if len(opts.recvQueues) > 0 && opts.consumers == 0 {
+		opts.consumers = 1
+	}
 	c = &AMQPConn{
 		conns:     make([]*amqp.Conn, opts.connections),
 		senders:   make(map[string]amqpSenders),
