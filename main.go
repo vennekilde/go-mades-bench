@@ -35,6 +35,7 @@ func main() {
 	flag.Uint64Var(&bencher.consumers, "consumers", 1, "Number of go routines to use when sending")
 	flag.StringVar(&bencher.receiverCode, "receiver", "ecp-endpoint", "Receiver Component Code")
 	flag.StringVar(&bencher.messageType, "message-type", "TEST-MESSAGE", "Message type to send messages with")
+	flag.DurationVar(&bencher.interval, "interval", 0, "Interval between messages. If 0, messages are sent as fast as possible")
 	flag.BoolVar(&bencher.durable, "durable", true, "Should AMQP messages sent to the API broker be persisted")
 	flag.BoolVar(&bencher.fullyRandom, "random", false, "Create fully randomized messages, instead of only slightly modifying a random message each time it is sent")
 	flag.BoolVar(&bencher.cleanup, "cleanup", true, "Cleanup queues before starting the benchmark")
@@ -76,6 +77,7 @@ func main() {
 	default:
 		zap.L().Panic("unknown mode", zap.String("mode", mode))
 	}
+	bencher.ConfigureQueues()
 
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM)

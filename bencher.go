@@ -23,6 +23,7 @@ type BencherFlags struct {
 	durable      bool
 	fullyRandom  bool
 	cleanup      bool
+	interval     time.Duration
 
 	receiverCode string
 	messageType  string
@@ -58,23 +59,23 @@ func NewBencher() *Bencher {
 
 // prepareOutbox connects the the sender endpoint broker and sets up senders for the outbox and
 // receivers for the send event and outbox reply queues
-func (bencher *Bencher) ConnectQueues() {
+func (b *Bencher) ConnectQueues() {
 	var err error
-	if bencher.inboxConnOpts != nil {
-		bencher.inboxConnOpts.username = bencher.inboxAmqpUser
-		bencher.inboxConnOpts.password = bencher.inboxAmqpPass
+	if b.inboxConnOpts != nil {
+		b.inboxConnOpts.username = b.inboxAmqpUser
+		b.inboxConnOpts.password = b.inboxAmqpPass
 
-		bencher.inboxConn, err = newAMQPConn(bencher.inboxConnOpts)
+		b.inboxConn, err = newAMQPConn(b.inboxConnOpts)
 		if err != nil {
 			log.Fatal("Unable to create inbox AMQP client:", err)
 		}
 	}
 
-	if bencher.outboxConnOpts != nil {
-		bencher.outboxConnOpts.username = bencher.outboxAmqpUser
-		bencher.outboxConnOpts.password = bencher.outboxAmqpPass
+	if b.outboxConnOpts != nil {
+		b.outboxConnOpts.username = b.outboxAmqpUser
+		b.outboxConnOpts.password = b.outboxAmqpPass
 
-		bencher.outboxConn, err = newAMQPConn(bencher.outboxConnOpts)
+		b.outboxConn, err = newAMQPConn(b.outboxConnOpts)
 		if err != nil {
 			log.Fatal("Unable to create outbox AMQP client:", err)
 		}
@@ -105,10 +106,10 @@ func (b *Bencher) CreateQueueEndpointOutbox(conn *AMQPConn, trackID int, isTraci
 			size:         int(b.payloadSize),
 			fullyRandom:  b.fullyRandom,
 		},
-		Queue:             NewQueue(sendTracker),
-		maxUnacknowledged: b.maxInTransit,
-		senders:           conn.senders[queue],
-		goroutines:        int(b.goroutines),
+		Queue:      NewQueue(sendTracker),
+		senders:    conn.senders[queue],
+		goroutines: int(b.goroutines),
+		sendChan:   make(MessageEventListener, 1000),
 	}
 
 	return receiveQueue
@@ -236,20 +237,14 @@ func (b *Bencher) ConfigureForEndpoint() {
 	b.outboxConn.receivers[b.outbox].Close()
 
 	b.ConfigureTracker(5, b.payloadSize)
-	var ch MessageEventListener
-	if b.producers > 1 {
-		ch = make(MessageEventListener, 1000)
-	}
 
 	outboxQueue := b.CreateQueueEndpointOutbox(b.outboxConn, 0, false, 0b1111, b.outbox)
-	outboxQueue.sendChan = ch
 
 	outboxReplyQueue := b.CreateQueueEndpointOutboxReply(1, b.outboxReply)
 	inboxQueue := b.CreateQueueEndpointInbox(2, b.inbox)
 
 	sendEventQueue := b.CreateQueueEndpointSendEvent(3, b.sendEvent)
 	sendEventQueue.listenerType = 1 // receive event
-	sendEventQueue.listener = ch
 
 	b.queues = &Queues{
 		SenderQueue: outboxQueue,
@@ -258,6 +253,15 @@ func (b *Bencher) ConfigureForEndpoint() {
 			inboxQueue,
 			sendEventQueue,
 		},
+	}
+}
+
+func (b *Bencher) ConfigureQueues() {
+	if b.interval == 0 {
+		// Allow a new message to be sent each time a message is received in the last configured queue
+		sendQueue := b.queues.SenderQueue
+		recvQueue := b.queues.ReceiveQueues[len(b.queues.ReceiveQueues)-1]
+		recvQueue.listener = sendQueue.sendChan
 	}
 }
 
@@ -277,18 +281,12 @@ func (b *Bencher) ConfigureForEndpointTracing() {
 	b.outboxConn.receivers[b.outbox].Close()
 
 	b.ConfigureTracker(3, 1)
-	var ch MessageEventListener
-	if b.producers > 1 {
-		ch = make(MessageEventListener, 1000)
-	}
 
 	outboxQueue := b.CreateQueueEndpointOutbox(b.outboxConn, 0, true, 0b111, b.outbox)
-	outboxQueue.sendChan = ch
 
 	outboxReplyQueue := b.CreateQueueEndpointOutboxReply(1, b.outboxReply)
 
 	sendEventQueue := b.CreateQueueEndpointSendEventTracing(2, b.sendEvent)
-	sendEventQueue.listener = ch
 
 	b.queues = &Queues{
 		SenderQueue: outboxQueue,
@@ -319,16 +317,10 @@ func (b *Bencher) ConfigureForAMQP() {
 	b.CleanQueues()
 
 	b.ConfigureTracker(2, b.payloadSize)
-	var ch MessageEventListener
-	if b.producers > 1 {
-		ch = make(MessageEventListener, 1000)
-	}
 
 	outboxQueue := b.CreateQueueEndpointOutbox(b.outboxConn, 0, false, 0b10, b.inbox)
-	outboxQueue.sendChan = ch
 
 	inboxQueue := b.CreateQueueEndpointInbox(1, b.inbox)
-	inboxQueue.listener = ch
 
 	b.queues = &Queues{
 		SenderQueue:   outboxQueue,
@@ -359,18 +351,12 @@ func (b *Bencher) ConfigureForToolbox() {
 	b.outboxConn.receivers[b.outbox].Close()
 
 	b.ConfigureTracker(3, b.payloadSize)
-	var ch MessageEventListener
-	if b.producers > 1 {
-		ch = make(MessageEventListener, 1000)
-	}
 
 	outboxQueue := b.CreateQueueEndpointOutbox(b.outboxConn, 0, false, 0b11, b.outbox)
-	outboxQueue.sendChan = ch
 
 	inboxQueue := b.CreateQueueEndpointInbox(1, b.inbox)
 
 	outboxReplyQueue := b.CreateQueueToolboxOutboxReply(2, b.outboxReply)
-	outboxReplyQueue.listener = ch
 
 	b.queues = &Queues{
 		SenderQueue: outboxQueue,
@@ -381,18 +367,63 @@ func (b *Bencher) ConfigureForToolbox() {
 	}
 }
 
-func (bencher *Bencher) startBenching() {
+func (b *Bencher) startBenching() {
 	go func() {
-		for i := 1; bencher.tracker.End.IsZero(); i++ {
+		for i := 1; b.tracker.End.IsZero(); i++ {
 			log.Printf("Intermediate Report #%d\n", i)
-			bencher.tracker.BenchResults(os.Stdout)
+			b.tracker.BenchResults(os.Stdout)
 			time.Sleep(time.Second * 2)
 		}
 	}()
 
-	bencher.tracker.SetStart(time.Now())
-	bencher.queues.Start()
-	bencher.tracker.AwaitEnd()
+	b.tracker.SetStart(time.Now())
+	b.queues.Start()
+	b.startSending()
+	b.tracker.AwaitEnd()
+}
+
+func (b *Bencher) startSending() {
+	sendQueue := b.queues.SenderQueue
+	if b.interval > 0 {
+		// If an interval is set, send messages at that interval.
+		go func() {
+			ticker := time.NewTicker(b.interval)
+			defer ticker.Stop()
+			if b.payloadCount > 0 {
+				for i := uint64(0); i < b.payloadCount; i++ {
+					<-ticker.C
+					sendQueue.sendChan <- i
+				}
+			} else {
+				for {
+					<-ticker.C
+					sendQueue.sendChan <- 0
+				}
+			}
+		}()
+	} else {
+		// Send messages as fast as possible, but do not exceed maxInTransit if it is set
+		if b.maxInTransit > 0 {
+			// Send an initial batch of messages up to the maxInTransit limit
+			// After that, send a new message each time a message is received in the last configured queue
+			toSendNow := b.maxInTransit
+			if b.payloadCount > 0 && toSendNow > b.payloadCount {
+				toSendNow = b.payloadCount
+			}
+			for i := uint64(0); i < toSendNow; i++ {
+				sendQueue.sendChan <- i
+			}
+		} else {
+			initialMsgs := b.payloadCount
+			if initialMsgs <= 0 {
+				// Max uint64
+				initialMsgs = ^uint64(0)
+			}
+			for i := uint64(0); i < initialMsgs; i++ {
+				sendQueue.sendChan <- i
+			}
+		}
+	}
 }
 
 /*func (bencher *Bencher) printMissing() {
@@ -444,12 +475,12 @@ func (bencher *Bencher) startBenching() {
 	}
 }*/
 
-func (bencher *Bencher) close() {
-	if bencher.outboxConn != nil {
-		bencher.outboxConn.Close()
+func (b *Bencher) close() {
+	if b.outboxConn != nil {
+		b.outboxConn.Close()
 	}
 
-	if bencher.inboxConn != nil {
-		bencher.inboxConn.Close()
+	if b.inboxConn != nil {
+		b.inboxConn.Close()
 	}
 }

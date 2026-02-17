@@ -12,7 +12,8 @@
             "program": ".",
             "args": [
                 "-n=0",
-                "-max-in-transit=0",
+                "-interval=100ms",
+                "-max-in-transit=1000",
                 "-size=2500",
                 "-goroutines=1",
                 "-receiver=ecp-endpoint",
@@ -23,7 +24,7 @@
                 "-outbox-user=admin",
                 "-outbox-pass=admin",
                 "-mode=amqp",
-                "-producers=0",
+                "-producers=4",
                 "-cleanup=false",
                 "-consumers=10",
                 "-connections=5",

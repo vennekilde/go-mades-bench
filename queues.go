@@ -142,8 +142,6 @@ type SenderQueue struct {
 	senders    []*amqp.Sender
 	goroutines int
 	sendChan   MessageEventListener
-
-	maxUnacknowledged uint64
 }
 
 func (s *SenderQueue) Start() {
@@ -168,27 +166,6 @@ func (s *SenderQueue) Start() {
 					s.Send(sender, id, msg)
 				}
 			}(i)
-		}
-	}
-
-	if s.sendChan != nil {
-		if s.maxUnacknowledged > 0 {
-			toSendNow := s.maxUnacknowledged
-			if limit > 0 && toSendNow > limit {
-				toSendNow = limit
-			}
-			for i := uint64(0); i < toSendNow; i++ {
-				s.sendChan <- i
-			}
-		} else {
-			initialMsgs := limit
-			if initialMsgs <= 0 {
-				// Max uint64ubhyg fg
-				initialMsgs = ^uint64(0)
-			}
-			for i := uint64(0); i < initialMsgs; i++ {
-				s.sendChan <- i
-			}
 		}
 	}
 }
