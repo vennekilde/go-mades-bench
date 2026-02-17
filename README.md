@@ -42,10 +42,16 @@ docker exec -it go-mades-bench /bin/bash
 > go-mades-bench -h
 
 Usage of go-mades-bench:
+  -cleanup
+        Cleanup queues before starting the benchmark (default true)
+  -connections uint
+        Number of connections
+  -consumers uint
+        Number of go routines to use when sending (default 1)
   -durable
         Should AMQP messages sent to the API broker be persisted (default true)
   -goroutines uint
-        Number of go routines to use when sending (default "number of CPU vCores")
+        Number of go routines per producers (default 2)
   -inbox string
         inbox queue (default "ecp.endpoint.inbox")
   -inbox-addr string
@@ -54,6 +60,8 @@ Usage of go-mades-bench:
         Inbox broker username (default "password")
   -inbox-user string
         Inbox broker password (default "endpoint")
+  -interval duration
+        Interval between messages. If 0, messages are sent as fast as possible
   -max-in-transit uint
         Max messages allowed in transit. max-in-transit <= 0 means unlimited (default 1000)
   -message-type string
@@ -74,11 +82,14 @@ Usage of go-mades-bench:
         send event queue (default "ecp.endpoint.send.event")
   -outbox-user string
         Outbox broker username (default "endpoint")
+  -producers uint
+        Number of go routines to use when sending (default 1)
+  -random
+        Create fully randomized messages, instead of only slightly modifying a random message each time it is sent (default false)
   -receiver string
         Receiver Component Code (default "ecp-endpoint")
   -size uint
         Incompressible payload size to generate (default 1000000)
-  -v    Print all message events
 ```
 
 ## Example
@@ -109,7 +120,7 @@ Benchmark example where 10000 messages are sent with a size of 3kb
 
 Example of final report after sending 100 million messages with a size of 3kb and a maximum of 5000 messages allowed to be unacknowledged to prevent flooding the internal broker, as the benchmark can push messages way faster, than the endpoint can process them.
 
-Note: this test was done using a custom implementation of MADES/ECP, as sending 100 million messages using ECP, would take months and careful tuning to even succeed in running to completion.
+Note: this test was done using a custom implementation of MADES/ECP, as the ECP4 implementation cannot handle the throughput shown in here.
 
 ``` log
 > go-mades-bench -n=100000000 -size=3000 -max-in-transit=5000 -receiver=ecp-endpoint
