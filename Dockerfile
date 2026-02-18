@@ -1,6 +1,6 @@
 # Build args
 ARG BIN_NAME=go-mades-bench
-ARG GO_VERSION=1.25
+ARG GO_VERSION=1.26
 
 FROM golang:${GO_VERSION}-alpine AS build
 
@@ -11,7 +11,7 @@ RUN apk add --no-cache make
 RUN go build -ldflags="-s -w" -o ./bin/${BIN_NAME} .
 
 #FROM gcr.io/distroless/static AS final
-FROM alpine:latest as final
+FROM alpine:latest AS final
 # Build args
 ARG BIN_NAME
 # Use an unprivileged user.
